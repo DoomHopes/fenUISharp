@@ -131,22 +131,42 @@ namespace FenUISharp.WinFeatures
 
         private static async void InitWindowsMediaControls()
         {
-            CreateSessionManager();
+            try
+            {
+                CreateSessionManager();
 
-            TrySubscribeToCurrentSession();
-            await UpdateInfo();
+                TrySubscribeToCurrentSession();
+                await UpdateInfo();
+            }
+            catch (Exception e)
+            {
+                FLogger.Error("Exception in InitWindowsMediaControls: " + e.Message);
+            }
         }
 
         private static async void CreateSessionManager()
         {
-            globSessionManager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-
-            if (!ContinousPolling)
+            try
             {
-                globSessionManager.SessionsChanged += SessionChangedHandler;
-            }
+                var requestOperation = GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+                if (requestOperation == null) return;
 
-            globSessionManager.SessionsChanged += (x, y) => onSessionChanged?.Invoke();
+                var manager = await requestOperation;
+                if (manager == null) return;
+
+                globSessionManager = manager;
+
+                if (!ContinousPolling)
+                {
+                    globSessionManager.SessionsChanged += SessionChangedHandler;
+                }
+
+                globSessionManager.SessionsChanged += (x, y) => onSessionChanged?.Invoke();
+            }
+            catch (Exception e)
+            {
+                FLogger.Error("Exception in CreateSessionManager: " + e.Message);
+            }
         }
 
         private static void SessionChangedHandler(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
@@ -159,17 +179,22 @@ namespace FenUISharp.WinFeatures
             if (globSessionManager == null) CreateSessionManager();
             if (currentSession == null) currentSession = globSessionManager?.GetCurrentSession();
 
-            if (currentSession != null)
+            // Фиксируем локальную ссылку на сессию, чтобы избежать гонок между потоками
+            var session = currentSession;
+            if (session != null)
             {
                 try
                 {
-                    var info = await currentSession.TryGetMediaPropertiesAsync();
+                    var mediaPropertiesOperation = session.TryGetMediaPropertiesAsync();
+                    if (mediaPropertiesOperation == null) return;
+
+                    var info = await mediaPropertiesOperation;
                     if (info == null) return;
 
-                    var playbackInfo = currentSession.GetPlaybackInfo();
+                    var playbackInfo = session.GetPlaybackInfo();
                     // if (playbackInfo == null) return;
 
-                    var timelineProperties = currentSession.GetTimelineProperties();
+                    var timelineProperties = session.GetTimelineProperties();
 
                     bool infoChanged = info.Title != cachedInfo.title || info.Artist != cachedInfo.artist;
 
@@ -177,7 +202,7 @@ namespace FenUISharp.WinFeatures
                     cachedInfo.artist = info.Artist;
                     cachedInfo.album = info.AlbumTitle;
                     cachedInfo.albumArtist = info.AlbumArtist;
-                    cachedInfo.sourceAppModelId = currentSession.SourceAppUserModelId;
+                    cachedInfo.sourceAppModelId = session.SourceAppUserModelId;
 
                     if (playbackInfo != null)
                     {
@@ -228,14 +253,35 @@ namespace FenUISharp.WinFeatures
 
         private static async void UpdateThumbnailAsync()
         {
+            // Фиксируем локальную ссылку на сессию, чтобы не упасть при её обнулении в другом потоке
+            var session = currentSession;
+            if (session == null) return;
+
             try
             {
-                var info = await currentSession?.TryGetMediaPropertiesAsync();
+                var mediaPropertiesOperation = session.TryGetMediaPropertiesAsync();
+                if (mediaPropertiesOperation == null) return;
+
+                var info = await mediaPropertiesOperation;
+                if (info == null) return;
 
                 var thumbnail = info.Thumbnail;
                 if (thumbnail != null)
                 {
-                    using var stream = await thumbnail.OpenReadAsync();
+                    var openReadOperation = thumbnail.OpenReadAsync();
+                    if (openReadOperation == null)
+                    {
+                        cachedInfo.thumbnail = null;
+                        return;
+                    }
+
+                    using var stream = await openReadOperation;
+                    if (stream == null)
+                    {
+                        cachedInfo.thumbnail = null;
+                        return;
+                    }
+
                     cachedInfo.thumbnail = ConvertThumbnailToSkImage(stream);
 
                     if (lastThumbnail == null || !AreThumbnailsEqual(lastThumbnail, cachedInfo.thumbnail))
@@ -246,9 +292,18 @@ namespace FenUISharp.WinFeatures
                     }
                 }
                 else
+                {
                     cachedInfo.thumbnail = null;
+                }
             }
-            catch (COMException _) { return; }
+            catch (COMException)
+            {
+                return;
+            }
+            catch (Exception e)
+            {
+                FLogger.Error("Exception in UpdateThumbnailAsync: " + e.Message);
+            }
         }
 
         private const int THUMBNAIL_SIZE = 512;
@@ -310,64 +365,105 @@ namespace FenUISharp.WinFeatures
 
         public static async void SetTimelineTime(TimeSpan time)
         {
-            await currentSession?.TryChangePlaybackPositionAsync(time.Ticks);
+            var session = currentSession;
+            if (session == null) return;
+
+            try
+            {
+                var changePositionOperation = session.TryChangePlaybackPositionAsync(time.Ticks);
+                if (changePositionOperation == null) return;
+
+                await changePositionOperation;
+            }
+            catch (Exception e)
+            {
+                FLogger.Error("Exception in SetTimelineTime: " + e.Message);
+            }
         }
 
         private static async void MediaPropertiesChangedHandler(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
         {
-            await UpdateInfo();
-            onMediaUpdated?.Invoke();
+            try
+            {
+                await UpdateInfo();
+                onMediaUpdated?.Invoke();
+            }
+            catch (Exception e)
+            {
+                FLogger.Error("Exception in MediaPropertiesChangedHandler: " + e.Message);
+            }
         }
 
         private static async void PlaybackInfoChangedHandler(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
         {
-            await UpdateInfo();
-            onTimelineUpdated?.Invoke();
+            try
+            {
+                await UpdateInfo();
+                onTimelineUpdated?.Invoke();
+            }
+            catch (Exception e)
+            {
+                FLogger.Error("Exception in PlaybackInfoChangedHandler: " + e.Message);
+            }
+        }
+
+        private static async Task AwaitOperationIfNotNullAsync(IAsyncOperation<bool>? operation)
+        {
+            if (operation == null) return;
+            await operation;
         }
 
         public static void TriggerMediaControl(MediaControlTrigger trigger)
         {
             Task.Run(async () =>
             {
-                if (currentSession == null) return;
+                var session = currentSession;
+                if (session == null) return;
 
-                var playbackInfo = currentSession.GetPlaybackInfo();
-                switch (trigger)
+                try
                 {
-                    case MediaControlTrigger.Play:
-                        await currentSession.TryPlayAsync();
-                        break;
-                    case MediaControlTrigger.Stop:
-                        await currentSession.TryStopAsync();
-                        break;
-                    case MediaControlTrigger.PlayPauseToggle:
-                        await currentSession.TryTogglePlayPauseAsync();
-                        break;
-                    case MediaControlTrigger.SkipNext:
-                        await currentSession.TrySkipNextAsync();
-                        break;
-                    case MediaControlTrigger.SkipPrevious:
-                        await currentSession.TrySkipPreviousAsync();
-                        break;
-                    case MediaControlTrigger.ToggleShuffle:
-                        if (playbackInfo != null)
-                            await currentSession.TryChangeShuffleActiveAsync(!playbackInfo.IsShuffleActive.GetValueOrDefault());
-                        break;
-                    case MediaControlTrigger.SwapLoopMode:
-                        if (playbackInfo != null)
-                        {
-                            MediaPlaybackAutoRepeatMode nextMode = playbackInfo.AutoRepeatMode switch
+                    var playbackInfo = session.GetPlaybackInfo();
+                    switch (trigger)
+                    {
+                        case MediaControlTrigger.Play:
+                            await AwaitOperationIfNotNullAsync(session.TryPlayAsync());
+                            break;
+                        case MediaControlTrigger.Stop:
+                            await AwaitOperationIfNotNullAsync(session.TryStopAsync());
+                            break;
+                        case MediaControlTrigger.PlayPauseToggle:
+                            await AwaitOperationIfNotNullAsync(session.TryTogglePlayPauseAsync());
+                            break;
+                        case MediaControlTrigger.SkipNext:
+                            await AwaitOperationIfNotNullAsync(session.TrySkipNextAsync());
+                            break;
+                        case MediaControlTrigger.SkipPrevious:
+                            await AwaitOperationIfNotNullAsync(session.TrySkipPreviousAsync());
+                            break;
+                        case MediaControlTrigger.ToggleShuffle:
+                            if (playbackInfo != null)
+                                await AwaitOperationIfNotNullAsync(session.TryChangeShuffleActiveAsync(!playbackInfo.IsShuffleActive.GetValueOrDefault()));
+                            break;
+                        case MediaControlTrigger.SwapLoopMode:
+                            if (playbackInfo != null)
                             {
-                                MediaPlaybackAutoRepeatMode.None => MediaPlaybackAutoRepeatMode.Track,
-                                MediaPlaybackAutoRepeatMode.Track => MediaPlaybackAutoRepeatMode.List,
-                                _ => MediaPlaybackAutoRepeatMode.None
-                            };
-                            await currentSession.TryChangeAutoRepeatModeAsync(nextMode);
-                        }
-                        break;
-                }
+                                MediaPlaybackAutoRepeatMode nextMode = playbackInfo.AutoRepeatMode switch
+                                {
+                                    MediaPlaybackAutoRepeatMode.None => MediaPlaybackAutoRepeatMode.Track,
+                                    MediaPlaybackAutoRepeatMode.Track => MediaPlaybackAutoRepeatMode.List,
+                                    _ => MediaPlaybackAutoRepeatMode.None
+                                };
+                                await AwaitOperationIfNotNullAsync(session.TryChangeAutoRepeatModeAsync(nextMode));
+                            }
+                            break;
+                    }
 
-                await UpdateInfo();
+                    await UpdateInfo();
+                }
+                catch (Exception e)
+                {
+                    FLogger.Error("Exception in TriggerMediaControl: " + e.Message);
+                }
             });
         }
     }
